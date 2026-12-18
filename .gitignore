@@ -1,0 +1,8 @@
+# OS & local tooling
+.DS_Store
+.superpowers/
+
+# Separate repositories living in this workspace
+android/
+backend/
+project/
