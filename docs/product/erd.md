@@ -416,3 +416,85 @@ CREATE INDEX idx_transfers_to_wallet ON wallet_transfers (to_wallet_id);
 | `FIX-09`, `FIX-09d`, `FIX-09f` | Laporan Analitik, Donut/Line Chart & Per-Anggota | `TRANSACTIONS`, `WALLETS`, `WALLET_MEMBERS`, `CATEGORIES`, `USERS` |
 | `FIX-10`, `SET-02`, `SET-03` | Pengaturan, Arsip Dompet & Logout | `USERS`, `USER_SETTINGS`, `WALLETS`, `WALLET_MEMBERS` |
 | `FAMILY-00`, `FAMILY-01`, `FAMILY-01b/d/e/f`, `FAMILY-02`, `FAMILY-02b` | Shared Family Wallet, Role, Invite & QR | `WALLETS` (`join_code`), `WALLET_MEMBERS` (`status`), `USERS`, `TRANSACTIONS` |
+| `SET-04`, `SET-04b`, `ML-NOTIF-01c` | Aktivasi Kode & Mode Admin / Debug Entitlements | `FEATURES`, `ACTIVATION_CODES`, `ACTIVATION_CODE_FEATURES`, `CODE_REDEMPTIONS`, `USER_FEATURE_ENTITLEMENTS` |
+
+---
+
+## Domain Tambahan: Aktivasi Kode & Feature Entitlements (v1.1)
+
+Dirancang agar pengguna bisa membuka fitur masa depan (`future feature`) tanpa top-up/pembayaran cukup dengan menukarkan kode aktivasi. Untuk tahap awal, fitur pertama yang dibuka adalah **`admin_debug_mode`** (menampilkan panel simulasi/mocking notifikasi di halaman Deteksi Notifikasi `ML-NOTIF-01c`).
+
+```mermaid
+erDiagram
+    USERS ||--o{ CODE_REDEMPTIONS : redeems
+    USERS ||--o{ USER_FEATURE_ENTITLEMENTS : owns
+    USERS ||--o{ ACTIVATION_CODES : creates
+
+    ACTIVATION_CODES ||--o{ ACTIVATION_CODE_FEATURES : grants
+    FEATURES ||--o{ ACTIVATION_CODE_FEATURES : included_in
+
+    ACTIVATION_CODES ||--o{ CODE_REDEMPTIONS : logged_in
+    ACTIVATION_CODES ||--o{ USER_FEATURE_ENTITLEMENTS : unlocked_by
+    FEATURES ||--o{ USER_FEATURE_ENTITLEMENTS : entitles
+
+    FEATURES {
+        varchar(64) key PK "Contoh: admin_debug_mode, ai_insights"
+        varchar(120) name "Label yang tampil di UI"
+        text description "Ringkasan fungsi fitur"
+        varchar(32) category "ADMIN | DEBUG | BETA | PREMIUM"
+        boolean is_active "Toggle global fitur"
+        timestamptz created_at
+    }
+
+    ACTIVATION_CODES {
+        uuid id PK
+        varchar(64) code UK "Uppercase normalized, mis. ADMIN-DEBUG-2026"
+        varchar(255) description "Catatan internal kode"
+        int max_redemptions "NULL = unlimited"
+        int used_count "Default 0, atomic increment"
+        int grant_duration_days "NULL = permanen"
+        timestamptz expires_at "NULL = tidak kedaluwarsa"
+        boolean is_active "Default true"
+        uuid created_by FK "Nullable -> USERS.id"
+        timestamptz created_at
+    }
+
+    ACTIVATION_CODE_FEATURES {
+        uuid code_id PK,FK "-> ACTIVATION_CODES.id"
+        varchar(64) feature_key PK,FK "-> FEATURES.key"
+    }
+
+    CODE_REDEMPTIONS {
+        uuid id PK
+        uuid code_id FK "-> ACTIVATION_CODES.id"
+        uuid user_id FK "-> USERS.id"
+        timestamptz redeemed_at
+        varchar(45) client_ip "Nullable, untuk audit"
+    }
+
+    USER_FEATURE_ENTITLEMENTS {
+        uuid id PK
+        uuid user_id FK "-> USERS.id"
+        varchar(64) feature_key FK "-> FEATURES.key"
+        uuid source_code_id FK "Nullable -> ACTIVATION_CODES.id"
+        timestamptz granted_at
+        timestamptz expires_at "NULL = permanen"
+        timestamptz revoked_at "Nullable (nonaktif manual)"
+    }
+```
+
+### Aturan Bisnis & Constraint Penting
+1. **Unik & Idempoten**:
+   - `CODE_REDEMPTIONS`: `UNIQUE (code_id, user_id)` mencegah 1 user menukarkan kode yang sama berkali-kali.
+   - `USER_FEATURE_ENTITLEMENTS`: `UNIQUE (user_id, feature_key)` memastikan runtime cek akses fitur cukup 1 lookup cepat.
+2. **Transaksi Redeem (`POST /api/v1/activation-codes/redeem`)**:
+   - Normalisasi input `code = strings.ToUpper(strings.TrimSpace(input))`.
+   - Validasi di dalam transaksi DB: `is_active = true`, `(expires_at IS NULL OR expires_at > NOW())`, `(max_redemptions IS NULL OR used_count < max_redemptions)`, dan user belum pernah redeem kode tersebut.
+   - `used_count` di-increment secara atomik, catat row di `CODE_REDEMPTIONS`, lalu `UPSERT` semua `feature_key` dari `ACTIVATION_CODE_FEATURES` ke `USER_FEATURE_ENTITLEMENTS` (dengan `revoked_at = NULL`).
+3. **Revoke / Nonaktifkan (`DELETE /api/v1/me/entitlements/{featureKey}`)**:
+   - Mengisi `revoked_at = NOW()` tanpa menghapus histori `CODE_REDEMPTIONS`.
+   - Di Android, UI membaca daftar entitlement aktif dari `GET /me` atau `GET /me/entitlements` (disimpan lokal di Room/DataStore agar tetap konsisten saat offline).
+4. **Seed Awal**:
+   - `FEATURES`: `('admin_debug_mode', 'Mode Admin & Debug', 'Akses panel simulasi notifikasi & alat pengujian internal.', 'ADMIN', true)`
+   - 1 kode admin dev/testing di-generate lewat seeder/CLI (jangan di-hardcode di build release).
+
